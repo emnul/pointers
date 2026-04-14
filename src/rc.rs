@@ -1,0 +1,78 @@
+use crate::cell::Cell;
+use std::marker::PhantomData;
+use std::ptr::NonNull;
+
+struct RcInner<T> {
+    value: T,
+    refcount: Cell<usize>,
+}
+
+// cant keep refcount in Rc<T> because every clone of Rc<T> will then have its
+// own refcount. How will we know when refcount goes to 0?
+pub struct Rc<T> {
+    // *const is different from a typical & shared reference. We do not have the same guarantees as
+    // the shared reference (ie there are no exclusive references to this thing). With the *const raw
+    // pointer we can only use it in an unsafe block to dereference it and turn it into a a
+    // reference. *const indicates that it will never be okay to mutate this thing. can't go from a
+    // *const -> &mut but you can go from a *mut -> &mut
+    inner: NonNull<RcInner<T>>,
+    // PhantomData tells Rust that when you drop an Rc, an RcInner<T> might be dropped and it needs
+    // to check that. Without the marker, Rust would not assume this to be the case because we only
+    // have a pointer to a RcInner<T>
+    _marker: PhantomData<RcInner<T>>,
+}
+
+impl<T> Rc<T> {
+    pub fn new(v: T) -> Self {
+        // Box gives us an allocation on the heap
+        let inner = Box::new(RcInner {
+            value: v,
+            refcount: Cell::new(1),
+        });
+
+        // into_raw prevents Box from getting dropped at the end of the scope
+        // SAFETY: Box does not give us a null pointer
+        Rc {
+            inner: unsafe { NonNull::new_unchecked(Box::into_raw(inner)) },
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<T> Clone for Rc<T> {
+    fn clone(&self) -> Self {
+        let inner = unsafe { self.inner.as_ref() };
+        let c = inner.refcount.get();
+        inner.refcount.set(c + 1);
+        Rc {
+            inner: self.inner,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<T> std::ops::Deref for Rc<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: self.inner is a Box that is only deallocated when the last Rc goes away
+        // we have an Rc, therefore the Box has not been deallocated, so deref is fine
+        &unsafe { self.inner.as_ref() }.value
+    }
+}
+
+impl<T> Drop for Rc<T> {
+    fn drop(&mut self) {
+        let inner = unsafe { self.inner.as_ref() };
+        let c = inner.refcount.get();
+        if c == 1 {
+            // SAFETY: we are the _only_ Rc left, and we are being dropped.
+            // therefore, after us, there will be no Rc's, and no references to T.
+            drop(inner);
+            let _ = unsafe { Box::from_raw(self.inner.as_ptr()) };
+        } else {
+            // there are other Rcs, so don't drop the Box!
+            inner.refcount.set(c - 1);
+        }
+    }
+}
